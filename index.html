@@ -4,18 +4,50 @@ var b=document.getElementById('go'),p=document.getElementById('pw'),s=document.g
 if(!window.crypto||!crypto.subtle||!window.TextEncoder||!window.Blob){s.textContent='此浏览器无法安全解密，请复制链接到最新版 Chrome 打开。';return}
 s.textContent='';b.disabled=false;
 function reset(text){s.textContent=text;b.textContent='重新拆信';b.disabled=false;bar.hidden=true}
-function load(){return new Promise(function(ok,no){if(cache)return ok(cache);var x=new XMLHttpRequest(),timer;
-function watch(){clearTimeout(timer);timer=setTimeout(function(){x.abort();no(Error('下载停滞，请切换 Wi-Fi 或移动网络后重试。'))},30000)}
-x.open('GET','./letter.bin?v=37551af');x.responseType='arraybuffer';x.timeout=180000;
-x.onprogress=function(e){watch();bar.value=Math.min(100,Math.floor(100*e.loaded/N));s.textContent='正在取信 · '+bar.value+'%（'+(e.loaded/1048576).toFixed(1)+' MB）'};
-x.ontimeout=x.onerror=function(){clearTimeout(timer);no(Error('下载失败，请切换网络后重试。'))};
-x.onload=function(){clearTimeout(timer);if(x.status!==200||!x.response||x.response.byteLength!==N)return no(Error('来信未完整下载，请换网络重试。'));cache=new Uint8Array(x.response);ok(cache)};watch();x.send()})}
+const note=document.querySelector('small'),save=document.createElement('button');
+save.type='button';save.textContent='提前保存到本机';save.style.cssText='background:transparent;color:#376484;font-size:14px;padding:5px;margin:5px 0';note.after(save);
+const version='f6a30d3d25cc3ded',size=2097152,hashes=["1065dd091c9d942a0704c3b30b47fae98e1b4a64b91e2b057935f4e8c0a73677","670290f4074e1e2c5dcf1554e5db2ad2b7ed2f65d228383b1de39a6bfa544120","4d83e4cd1fac9950ba264ee176c82feb45cef04e613b82ad0597f33bcaf4fdc1","5c3cedee3c7c34e77ae2e7677d057987a7b228aa0de6c79009d60a687c9d10fd","7d4812cc70cad16a1b7eab4fe2931770f6bb110021533c23ddcea05bb83bc453","9f339e1258a555f7c1372e559ed9334ba1f18a04ef846ca8e3b97f3c717c4ce6","3213b32884939c1089e3b430e777233cc760f51e1e7dce3887680894f7cd80fc","a27a3e8ab8ca97bad4f64760a61ce57a35aff7949f3fc20bdc07564ad957b8d5","bd2dcd9573a01dfd5cd302c8bd497e2ab3106d37ef97f56824a7940396ddd25e","a898559f32df82ab7f6ebe6be2b39d95b43864d327d849ed9d41e5c7730702a7","c40b7a4f19fde7cecab975596aa58043d856f62980b34abcd863fe1ca5775426"],root=new URL('./',location.href),key=i=>new URL('sealed-'+version+'-'+i,root).href;
+const storage=(async()=>{try{return await caches.open('winter-mail-7c4e-data-'+version)}catch(e){return null}})();
+let offline=false,stored=false,busy=false,task;
+function label(){if(stored){note.textContent=offline?'已保存到本机 · 可离线拆信':'已保存到本机 · 无需重复下载来信';save.hidden=true;save.style.display='none'}}
+if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{offline=true;label()}).catch(()=>{});
+async function valid(i,data){if(!data||data.length!==Math.min(size,N-i*size))return false;let h=new Uint8Array(await crypto.subtle.digest('SHA-256',data));return Array.from(h,x=>x.toString(16).padStart(2,'0')).join('')===hashes[i]}
+async function local(i){try{const c=await storage,r=c&&await c.match(key(i));if(r){const data=new Uint8Array(await r.arrayBuffer());if(await valid(i,data))return data;await c.delete(key(i))}}catch(e){}return null}
+async function checkLocal(){for(let i=0;i<hashes.length;i++)if(!await local(i))return false;return true}
+const initial=checkLocal().then(ok=>{stored=ok;label()});
+function download(i,progress){return new Promise((resolve,reject)=>{
+ const x=new XMLHttpRequest(),start=i*size,end=Math.min(N,start+size)-1;let timer;
+ const retry=()=>reject(Error('网络不稳定，请切换网络后重试；已保存的部分无需重下。'));
+ function watch(){clearTimeout(timer);timer=setTimeout(()=>{x.abort();retry()},20000)}
+ x.open('GET','./letter.bin');x.setRequestHeader('Range','bytes='+start+'-'+end);x.responseType='arraybuffer';x.timeout=120000;
+ x.onprogress=e=>{watch();progress(Math.min(e.loaded,end-start+1))};x.onloadend=()=>clearTimeout(timer);x.ontimeout=x.onerror=retry;
+ x.onload=()=>{if(x.status===206&&x.getResponseHeader('Content-Range')==='bytes '+start+'-'+end+'/'+N||x.status===200&&x.response.byteLength===N)resolve(new Uint8Array(x.response));else retry()};watch();x.send()
+})}
+async function collect(){
+ await initial;if(cache)return cache;
+ let buf=new Uint8Array(N),c=await storage,done=0,missing=[],persisted=!!c;
+ function showProgress(extra){bar.value=Math.floor((done+extra)*100/N);s.textContent='正在取信 · '+bar.value+'%（'+((done+extra)/1048576).toFixed(1)+' MB）'}
+ for(let i=0;i<hashes.length;i++){const bytes=await local(i);if(bytes){buf.set(bytes,i*size);done+=bytes.length}else missing.push(i)}
+ if(missing.length){showProgress(0);let whole=null;
+  for(const i of missing){let bytes;
+   for(let attempt=0;attempt<3;attempt++){
+    try{if(attempt)s.textContent='第 '+(i+1)+' 段正在重试…';let part=whole||await download(i,showProgress);if(part.length===N){whole=part;part=whole.subarray(i*size,(i+1)*size)}if(!await valid(i,part)){whole=null;throw Error('分段校验失败，请刷新重试。')}bytes=part;break}catch(e){if(attempt===2)throw e}
+   }
+   buf.set(bytes,i*size);done+=bytes.length;showProgress(0);
+   if(c)try{await c.put(key(i),new Response(bytes,{headers:{'Content-Type':'application/octet-stream'}}))}catch(e){persisted=false}
+  }
+ }
+ stored=persisted&&await checkLocal();label();if(!stored)note.textContent='此浏览器未能持久保存，仍可在线拆信';cache=buf;return buf
+}
+function load(){if(!task)task=collect().finally(()=>{task=null});return task}
+save.onclick=async()=>{if(b.disabled||busy)return;busy=true;b.disabled=save.disabled=true;bar.hidden=false;s.textContent='正在检查本地来信…';try{await load();s.textContent=stored?'保存成功，请输入口令拆信。':'请使用普通浏览模式或检查剩余空间。'}catch(e){s.textContent=e.message}finally{busy=false;b.disabled=save.disabled=false;bar.hidden=true}};
+
 function unlock(bytes,pass){s.textContent='正在验证口令…';bar.hidden=true;return crypto.subtle.importKey('raw',new TextEncoder().encode(pass.normalize('NFC')),'PBKDF2',false,['deriveKey']).then(function(k){return crypto.subtle.deriveKey({name:'PBKDF2',salt:bytes.subarray(0,16),iterations:600000,hash:'SHA-256'},k,{name:'AES-GCM',length:256},false,['decrypt'])}).then(function(k){return crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.subarray(16,28)},k,bytes.subarray(28))}).catch(function(e){if(e.name==='OperationError')throw Error('口令不正确或来信受损，请核对口令后重试。');throw Error('浏览器不支持解密，请使用最新版 Chrome。')})}
 function show(raw){cache=null;s.textContent='口令正确，正在打开雪景…';var f=document.createElement('iframe'),u=URL.createObjectURL(new Blob([raw],{type:'text/html;charset=utf-8'})),done=false;
 f.title='冬日来信';f.allow='autoplay';f.style.cssText='position:fixed;inset:0;width:100%;height:100%;border:none;opacity:0;pointer-events:none;background:white';
 function finish(good){if(done)return;done=true;clearTimeout(t);URL.revokeObjectURL(u);if(!good){f.remove();reset('雪景未能加载，请用 Chrome 打开或重试。');return}document.querySelector('form').remove();f.style.opacity='1';f.style.pointerEvents='auto';document.body.style.overflow='hidden'}
 var t=setTimeout(function(){finish(false)},25000);f.onload=function(){try{var d=f.contentDocument;finish(!!d.querySelector('#page1.active .want-btn')&&typeof f.contentWindow.goToPage==='function'&&!!d.querySelector('#snowSong'))}catch(e){finish(false)}};f.src=u;document.body.appendChild(f)}
-function start(){if(b.disabled)return;if(!p.value){s.textContent='请先输入口令';p.focus();return}var pass=p.value;p.blur();b.disabled=true;b.textContent='正在拆信…';bar.hidden=false;bar.value=0;s.textContent='正在连接，首次取信约 21.6 MB…';load().then(function(bytes){return unlock(bytes,pass)}).then(function(raw){p.value='';pass='';show(raw)}).catch(function(err){pass='';reset(err.message||'请刷新重试')})}
+function start(){if(b.disabled||busy)return;if(!p.value){s.textContent='请先输入口令';p.focus();return}var pass=p.value;p.blur();b.disabled=true;b.textContent='正在拆信…';bar.hidden=false;bar.value=0;s.textContent='正在连接，首次取信约 21.6 MB…';load().then(function(bytes){return unlock(bytes,pass)}).then(function(raw){p.value='';pass='';show(raw)}).catch(function(err){pass='';reset(err.message||'请刷新重试')})}
 b.onclick=start;p.onkeydown=function(e){if(e.key==='Enter'&&!e.isComposing){e.preventDefault();start()}};
 })();
 </script></html>
